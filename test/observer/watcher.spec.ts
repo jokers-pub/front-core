@@ -1,5 +1,5 @@
 import { moveUp, remove } from "@joker.front/shared";
-import { observer, defineObserverProperty, ShallowObserver } from "../../src/observer/index";
+import { observer, defineObserverProperty, ShallowObserver, combinedReply } from "../../src/observer/index";
 import { Watcher } from "../../src/observer/watcher";
 
 describe("Watcher Dependency Collection", () => {
@@ -461,5 +461,64 @@ describe("Watcher Dependency Collection", () => {
 
         target.value = { a: 3 };
         expect(isChanged).toBe(true);
+    });
+
+    describe("数组可变方法批量通知", () => {
+        it("splice 删除后 watcher 不会看到 undefined 中间态", () => {
+            let state = observer({ list: [{ id: 1 }, { id: 2 }, { id: 3 }] as any[] });
+            let snapshots: any[] = [];
+
+            new Watcher(
+                () => state.list,
+                (val: any) => {
+                    snapshots.push([...val]);
+                }
+            );
+
+            remove(state.list, state.list[2]);
+
+            expect(snapshots.length).toBe(1);
+            // 回调拿到的数组必须是完整的、无 undefined 空洞的
+            expect(snapshots[0].every((n: any) => n && n.id)).toBe(true);
+            expect(snapshots[0].length).toBe(2);
+        });
+
+        it("push 多个元素只通知一次", () => {
+            let state = observer({ list: [] as any[] });
+            let count = 0;
+
+            new Watcher(
+                () => state.list.length,
+                () => {
+                    count++;
+                }
+            );
+
+            state.list.push(1, 2, 3);
+
+            expect(count).toBe(1);
+            expect(state.list.length).toBe(3);
+        });
+
+        it("批量通知期间再操作数组也能保持完整状态", () => {
+            let state = observer({ list: [{ id: 1 }, { id: 2 }, { id: 3 }] as any[] });
+            let snapshots: any[] = [];
+
+            new Watcher(
+                () => state.list,
+                (val: any) => {
+                    snapshots.push([...val]);
+                }
+            );
+
+            combinedReply(() => {
+                state.list.splice(0, 1);
+                state.list.push({ id: 4 });
+            });
+
+            expect(snapshots.length).toBe(1);
+            expect(snapshots[0].every((n: any) => n && n.id)).toBe(true);
+            expect(snapshots[0].length).toBe(3);
+        });
     });
 });

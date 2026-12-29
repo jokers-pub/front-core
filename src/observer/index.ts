@@ -26,6 +26,66 @@ const OBJECTPROXY_DEPLEVE_ID = Symbol.for("__JOKER_OBJECTPROXY_DEPLEVE_ID__");
 const SET_PROTO_METHODS = new Set<string | symbol>();
 const MAP_PROTO_METHODS = new Set<string | symbol>();
 
+/**
+ * 会修改数组的方法：内部会分多步改写数组（如 splice 会先挪位、再把末位置 undefined、最后改 length），
+ * 若每一步都同步通知 watcher，watcher 会拿到处于中间状态的数组（含 undefined 空洞）。
+ * 因此这些方法统一放进 combinedReply 中执行，等整次操作完成后再通知。
+ */
+const ARRAY_MUTABLE_METHODS = new Set<string | symbol>([
+    "push",
+    "pop",
+    "shift",
+    "unshift",
+    "splice",
+    "sort",
+    "reverse",
+    "fill",
+    "copyWithin"
+]);
+
+/**
+ * Flag indicating if combined replies are active
+ */
+let isCombined = false;
+/**
+ * Queue for collecting combined dependency updates
+ */
+let combinedReplyQueue: Map<Dep, Array<string | symbol | number>> = new Map();
+
+/**
+ * 数组可变方法的包装函数缓存（所有代理数组共用，通过 this 指向具体代理）
+ */
+const ARRAY_MUTABLE_METHOD_CACHE = new Map<string | symbol, Function>();
+
+/**
+ * 获取数组可变方法的批量通知包装。
+ * 仅当方法仍是原生 Array.prototype 方法时才包装；
+ * 实例上被改写/覆盖的自定义方法原样返回，避免覆盖用户自定义操作。
+ */
+function getArrayMethodWrapper(name: string | symbol, method: Function): Function {
+    const originalMethod = (Array.prototype as any)[name];
+    if (method !== originalMethod) return method;
+
+    let wrapper = ARRAY_MUTABLE_METHOD_CACHE.get(name);
+    if (wrapper) return wrapper;
+
+    wrapper = function (this: any, ...args: any[]) {
+        // 已在批量通知中（外层 combinedReply 正在执行）则直接执行，避免嵌套 combinedReply 提前关闭批量状态
+        if (isCombined) {
+            return originalMethod.apply(this, args);
+        }
+
+        let result: any;
+        combinedReply(() => {
+            result = originalMethod.apply(this, args);
+        });
+        return result;
+    };
+
+    ARRAY_MUTABLE_METHOD_CACHE.set(name, wrapper);
+    return wrapper;
+}
+
 (function initProtoMethods() {
     // 缓存Set原型方法
     const setProto = Set.prototype;
@@ -108,6 +168,8 @@ function proxyData<T extends object | Set<any>>(data: T): T {
 
     const dep = new Dep();
     const isSetOrMap = data instanceof Set || data instanceof Map;
+    // 预计算，get trap 高频执行，避免每次反射判断数组类型
+    const isArray = Array.isArray(data);
     const mutableMethods = new Set(["add", "set", "delete", "clear"]);
 
     // 预缓存Set/Map方法，避免每次访问都创建新函数（性能优化）
@@ -178,6 +240,11 @@ function proxyData<T extends object | Set<any>>(data: T): T {
             } else {
                 // 普通对象和数组正常使用receiver，支持原型链继承场景
                 value = Reflect.get(target, key, receiver);
+
+                // 数组可变方法统一批量通知，避免 watcher 看到中间态数组
+                if (isArray && ARRAY_MUTABLE_METHODS.has(key) && typeof value === "function") {
+                    value = getArrayMethodWrapper(key, value);
+                }
             }
 
             // 仅在依赖收集阶段执行追踪
@@ -343,15 +410,6 @@ export class ShallowObserver<T> {
         }
     }
 }
-
-/**
- * Flag indicating if combined replies are active
- */
-let isCombined = false;
-/**
- * Queue for collecting combined dependency updates
- */
-let combinedReplyQueue: Map<Dep, Array<string | symbol | number>> = new Map();
 
 /**
  * Notify a dependency, either immediately or queue for combined reply

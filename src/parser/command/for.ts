@@ -18,6 +18,22 @@ function createExpress(letKey: string, keyVal: string, condition: string): Funct
     }
 }
 
+/**
+ * 将循环变量定义为作用域对象自身的普通属性
+ *
+ * 作用域对象通过 Object.create(ob) 创建，ob 可能是响应式 Proxy。
+ * 若循环变量只依赖原型链赋值，写入会落到 Proxy 上并触发依赖通知，
+ * 导致条件 watcher 反复重入循环（i++ 时无限递归爆栈）。
+ */
+function defineLoopVariable(target: object, letKey: string, value: any) {
+    Object.defineProperty(target, letKey, {
+        enumerable: true,
+        configurable: true,
+        writable: true,
+        value
+    });
+}
+
 export class ParserList extends IParser<AST.ForCommand, VNode.List> {
     public parser() {
         this.node = new VNode.List(this.parent);
@@ -41,6 +57,8 @@ export class ParserList extends IParser<AST.ForCommand, VNode.List> {
         let param = this.ast.param as AST.ConditionParam;
 
         let forOb = Object.create(this.ob);
+        // 循环变量定义在 forOb 自身，避免写入沿原型链落到响应式 ob 上触发依赖通知
+        defineLoopVariable(forOb, param.letKey, undefined);
 
         /**
          * 此处采用自定义表达式方法目的是：
